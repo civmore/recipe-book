@@ -15,10 +15,9 @@ function useMediaQuery(query) {
 
   return matches
 }
-import { loadData, saveData } from './storage.js'
-import { makeId, nowIso } from './helpers.js'
-import { supabase } from './supabase.js'
-import { getSession, signInWithPassword, signOut, onAuthStateChange } from './auth.js'
+import { loadData, addRecipe, updateRecipe, addComment as storageAddComment, toggleFavorite as storageToggleFavorite, archiveRecipe as storageArchiveRecipe, restoreRecipe as storageRestoreRecipe } from './storage.js'
+import { nowIso } from './helpers.js'
+import { getSession, signOut, onAuthStateChange } from './auth.js'
 import { AddRecipeDialog } from './components/AddRecipeDialog.jsx'
 import { RecipeCard } from './components/RecipeCard.jsx'
 import { RecipeRow } from './components/RecipeRow.jsx'
@@ -29,6 +28,12 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
+
+// Идентификатор комментария (хранится внутри jsonb-колонки comments)
+function makeId() {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID()
+  return `c-${Date.now()}-${Math.random().toString(16).slice(2)}`
+}
 
 const TABS = [
   { id: 'all', label: 'Все' },
@@ -63,8 +68,10 @@ export default function App() {
   const [query, setQuery] = useState('')
   const [view, setView] = useState(null)
   const [toast, setToast] = useState(null)
+  const [saving, setSaving] = useState(false)
 
   const recipesRef = useRef([])
+  const savingRef = useRef(false)
   const toastTimer = useRef(null)
 
   // Проверка сессии при загрузке
@@ -75,7 +82,7 @@ export default function App() {
       if (cancelled) return
       setCheckingAuth(false)
       if (data?.session?.user?.email) {
-        setAuthUser({ email: data.session.user.email })
+        setAuthUser({ email: data.session.user.email, id: data.session.user.id })
       }
     })()
     return () => { cancelled = true }
@@ -85,7 +92,7 @@ export default function App() {
   useEffect(() => {
     const { data } = onAuthStateChange((_event, session) => {
       if (session?.user?.email) {
-        setAuthUser({ email: session.user.email })
+        setAuthUser({ email: session.user.email, id: session.user.id })
       } else {
         setAuthUser(null)
       }
@@ -94,17 +101,28 @@ export default function App() {
   }, [])
 
   // Загрузка данных при входе
-  useEffect(() => {
-    if (!authUser) {
-      setRecipes([])
+  async function loadRecipes(userId, isCancelled = () => false) {
+    try {
+      const data = await loadData(userId)
+      if (isCancelled()) return
+      recipesRef.current = data
+      setRecipes(data)
       setWarning(null)
-      return
+    } catch (err) {
+      if (isCancelled()) return
+      setWarning('Не удалось загрузить рецепты')
     }
-    const { data, warning: warn } = loadData(authUser.email)
-    setRecipes(data.recipes)
-    setWarning(warn || null)
-    recipesRef.current = data.recipes
-  }, [authUser])
+  }
+
+  useEffect(() => {
+    recipesRef.current = []
+    setRecipes([])
+    setWarning(null)
+    if (!authUser) return undefined
+    let cancelled = false
+    loadRecipes(authUser.id, () => cancelled)
+    return () => { cancelled = true }
+  }, [authUser?.id])
 
   function notify(text, kind = 'info') {
     setToast({ text, kind })
@@ -121,10 +139,6 @@ export default function App() {
     const next = typeof updater === 'function' ? updater(recipesRef.current) : updater
     recipesRef.current = next
     setRecipes(next)
-    if (authUser) {
-      const error = saveData(next, authUser.email)
-      if (error) notify(error, 'error')
-    }
   }
 
   const tabRecipes = useMemo(() => {
@@ -144,6 +158,14 @@ export default function App() {
     if (!needle) return sorted
     return sorted.filter((recipe) => recipe.title.toLocaleLowerCase('ru-RU').includes(needle))
   }, [tabRecipes, query])
+
+  // После входа берём пользователя из сессии Supabase, а не из формы:
+  // так в состоянии всегда есть и email, и id.
+  async function handleLogin() {
+    const { data } = await getSession()
+    const user = data?.session?.user
+    if (user?.email) setAuthUser({ email: user.email, id: user.id })
+  }
 
   function handleLogout() {
     signOut()
@@ -165,90 +187,119 @@ export default function App() {
     setView({ type: 'edit', id })
   }
 
-  function handleSaveRecipe(draft) {
-    const now = nowIso()
-    const recipe = {
-      ...draft,
-      id: makeId(),
-      isFavorite: false,
-      archived: false,
-      archiveReason: null,
-      createdAt: now,
-      updatedAt: now,
-      comments: [],
+  async function handleSaveRecipe(draft) {
+    if (savingRef.current) return
+    savingRef.current = true
+    setSaving(true)
+    try {
+      const recipe = await addRecipe(draft, authUser.id)
+      commit((previous) => [recipe, ...previous])
+      setView(null)
+      setTab('all')
+      setQuery('')
+      notify('Рецепт добавлен')
+    } catch (err) {
+      notify('Не удалось добавить рецепт', 'error')
+    } finally {
+      savingRef.current = false
+      setSaving(false)
     }
-    commit((previous) => [recipe, ...previous])
-    setView(null)
-    setTab('all')
-    setQuery('')
-    notify('Рецепт добавлен')
   }
 
-  function handleEditRecipe(id, draft) {
-    const now = nowIso()
+  async function handleEditRecipe(id, draft) {
+    if (savingRef.current) return
+    savingRef.current = true
+    setSaving(true)
+    try {
+      const updated = await updateRecipe(id, draft, authUser.id)
+      commit((previous) =>
+        previous.map((recipe) => (recipe.id === id ? { ...recipe, ...updated } : recipe)),
+      )
+      setView({ type: 'card', id })
+      notify('Рецепт обновлён')
+    } catch (err) {
+      notify('Не удалось обновить рецепт', 'error')
+    } finally {
+      savingRef.current = false
+      setSaving(false)
+    }
+  }
+
+  async function toggleFavorite(id) {
+    const recipe = recipesRef.current.find((r) => r.id === id)
+    if (!recipe) return
+    const next = !recipe.isFavorite
     commit((previous) =>
-      previous.map((recipe) =>
-        recipe.id === id
-          ? {
-              ...recipe,
-              ...draft,
-              updatedAt: now,
-            }
-          : recipe,
+      previous.map((r) =>
+        r.id === id ? { ...r, isFavorite: next, updatedAt: nowIso() } : r,
       ),
     )
-    setView({ type: 'card', id })
-    notify('Рецепт обновлён')
+    try {
+      await storageToggleFavorite(id, next, authUser.id)
+    } catch (err) {
+      commit((previous) =>
+        previous.map((r) =>
+          r.id === id ? { ...r, isFavorite: !next, updatedAt: nowIso() } : r,
+        ),
+      )
+      notify('Не удалось сохранить', 'error')
+    }
   }
 
-  function toggleFavorite(id) {
-    commit((previous) =>
-      previous.map((recipe) =>
-        recipe.id === id ? { ...recipe, isFavorite: !recipe.isFavorite, updatedAt: nowIso() } : recipe,
-      ),
-    )
-  }
-
-  function addComment(id, text) {
+  async function addComment(id, text) {
+    const recipe = recipesRef.current.find((r) => r.id === id)
+    if (!recipe) return
     const comment = { id: makeId(), text, createdAt: nowIso() }
     commit((previous) =>
-      previous.map((recipe) =>
-        recipe.id === id
-          ? { ...recipe, comments: [comment, ...recipe.comments], updatedAt: nowIso() }
-          : recipe,
+      previous.map((r) =>
+        r.id === id
+          ? { ...r, comments: [comment, ...r.comments], updatedAt: nowIso() }
+          : r,
       ),
     )
-    notify('Комментарий добавлен')
+    try {
+      await storageAddComment(id, comment, authUser.id)
+    } catch (err) {
+      commit((previous) =>
+        previous.map((r) =>
+          r.id === id ? { ...r, comments: r.comments.filter((c) => c.id !== comment.id), updatedAt: nowIso() } : r,
+        ),
+      )
+      notify('Не удалось добавить комментарий', 'error')
+    }
   }
 
-  function archiveRecipe(id, reason) {
+  async function archiveRecipe(id, reason) {
     const cleanReason = reason.trim()
-    commit((previous) =>
-      previous.map((recipe) =>
-        recipe.id === id
-          ? {
-              ...recipe,
-              archived: true,
-              archiveReason: cleanReason || null,
-              updatedAt: nowIso(),
-            }
-          : recipe,
-      ),
-    )
-    setView(null)
-    notify('Рецепт отправлен в архив')
+    try {
+      await storageArchiveRecipe(id, cleanReason, authUser.id)
+      commit((previous) =>
+        previous.map((recipe) =>
+          recipe.id === id
+            ? { ...recipe, archived: true, archiveReason: cleanReason || null, updatedAt: nowIso() }
+            : recipe,
+        ),
+      )
+      setView(null)
+    } catch (err) {
+      notify('Не удалось отправить в архив', 'error')
+    }
   }
 
-  function restoreRecipe(id) {
-    commit((previous) =>
-      previous.map((recipe) =>
-        recipe.id === id
-          ? { ...recipe, archived: false, archiveReason: null, updatedAt: nowIso() }
-          : recipe,
-      ),
-    )
-    setView(null)
-    notify('Рецепт возвращён из архива')
+  async function restoreRecipe(id) {
+    try {
+      await storageRestoreRecipe(id, authUser.id)
+      commit((previous) =>
+        previous.map((recipe) =>
+          recipe.id === id
+            ? { ...recipe, archived: false, archiveReason: null, updatedAt: nowIso() }
+            : recipe,
+        ),
+      )
+      setView(null)
+    } catch (err) {
+      notify('Не удалось вернуть из архива', 'error')
+    }
   }
 
   const activeRecipe = view?.id ? recipes.find((recipe) => recipe.id === view.id) : null
@@ -260,7 +311,7 @@ export default function App() {
     return <div className="login"><div className="login-inner"><h1 className="login-title">Книга рецептов</h1><p className="login-subtitle">Проверяем вход…</p></div></div>
   }
   if (!authUser) {
-    return <LoginScreen onLogin={setAuthUser} />
+    return <LoginScreen onLogin={handleLogin} />
   }
 
   // Основное приложение
@@ -320,6 +371,9 @@ export default function App() {
       {warning ? (
         <div className="notice" role="status">
           <p>{warning}</p>
+          <Button variant="outline" size="sm" onClick={() => loadRecipes(authUser.id)}>
+            Повторить
+          </Button>
           <Button
             variant="ghost"
             size="icon"
@@ -403,20 +457,21 @@ export default function App() {
       </main>
 
       {view?.type === 'add' ? (
-        <Dialog open={true} onOpenChange={() => setView(null)}>
-          <DialogContent position="bottom" className="modal--sheet" onOpenChange={() => setView(null)}>
-            <AddRecipeDialog onClose={() => setView(null)} onSave={handleSaveRecipe} />
+        <Dialog open={true} onOpenChange={() => !saving && setView(null)}>
+          <DialogContent position="bottom" className="modal--sheet" onOpenChange={() => !saving && setView(null)}>
+            <AddRecipeDialog onClose={() => !saving && setView(null)} onSave={handleSaveRecipe} saving={saving} />
           </DialogContent>
         </Dialog>
       ) : null}
 
       {view?.type === 'edit' && activeRecipe ? (
-        <Dialog open={true} onOpenChange={() => setView({ type: 'card', id: activeRecipe.id })}>
-          <DialogContent position="bottom" className="modal--sheet" onOpenChange={() => setView({ type: 'card', id: activeRecipe.id })}>
+        <Dialog open={true} onOpenChange={() => !saving && setView({ type: 'card', id: activeRecipe.id })}>
+          <DialogContent position="bottom" className="modal--sheet" onOpenChange={() => !saving && setView({ type: 'card', id: activeRecipe.id })}>
             <AddRecipeDialog
-              onClose={() => setView({ type: 'card', id: activeRecipe.id })}
+              onClose={() => !saving && setView({ type: 'card', id: activeRecipe.id })}
               onSave={(draft) => handleEditRecipe(activeRecipe.id, draft)}
               initialData={activeRecipe}
+              saving={saving}
             />
           </DialogContent>
         </Dialog>

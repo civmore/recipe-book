@@ -1,116 +1,176 @@
-import { makeId, nowIso, normalizeUrl } from './helpers.js'
+// Хранение рецептов: Supabase (таблица public.recipes).
+// Все поля в camelCase внутри приложения, в Supabase отправляются в snake_case.
 
-export const STORAGE_KEY = 'recipebook.data.v1'
-const PERSONAL_KEY_PREFIX = 'recipebook.data.v1:'
-const BROKEN_BACKUP_PREFIX = 'recipebook.data.v1.broken.'
+import { supabase } from './supabase.js'
 
-// Персональный ключ для каждого email
-export function getStorageKey(email) {
-  return `${PERSONAL_KEY_PREFIX}${email}`
+/* ===== camelCase ↔ snake_case ===== */
+
+const CAMEL_TO_SNAKE = {
+  id: 'id',
+  userId: 'user_id',
+  title: 'title',
+  sourceUrl: 'source_url',
+  imageUrl: 'image_url',
+  ingredients: 'ingredients',
+  preparation: 'preparation',
+  isFavorite: 'is_favorite',
+  archived: 'archived',
+  archiveReason: 'archive_reason',
+  comments: 'comments',
+  createdAt: 'created_at',
+  updatedAt: 'updated_at',
 }
 
-function emptyData() {
-  return { version: 1, recipes: [] }
+function toSnake(obj) {
+  const out = {}
+  for (const [key, value] of Object.entries(obj)) {
+    const snakeKey = CAMEL_TO_SNAKE[key] ?? key
+    out[snakeKey] = value
+  }
+  return out
 }
 
-function normalizeComment(comment) {
-  if (!comment || typeof comment !== 'object') return null
-  const text = typeof comment.text === 'string' ? comment.text.trim() : ''
-  if (!text) return null
-  return {
-    id: typeof comment.id === 'string' && comment.id ? comment.id : makeId(),
-    text,
-    createdAt: typeof comment.createdAt === 'string' && comment.createdAt ? comment.createdAt : nowIso(),
+function fromSnake(obj) {
+  const out = {}
+  for (const [key, value] of Object.entries(obj)) {
+    const camelKey = Object.entries(CAMEL_TO_SNAKE)
+      .find(([_, v]) => v === key)?.[0] ?? key
+    out[camelKey] = value
   }
+  return out
 }
 
-function normalizeRecipe(recipe) {
-  if (!recipe || typeof recipe !== 'object') return null
-  const sourceUrl = typeof recipe.sourceUrl === 'string' && recipe.sourceUrl ? recipe.sourceUrl : null
-  // sourceType/sourceDomain больше не используются, но старые рецепты могут их иметь — игнорируем
+/* ===== Загрузка списка ===== */
 
-  // preparation: новый формат — plain string; старый — объект { mode, steps, text }
-  let preparation = ''
-  if (typeof recipe.preparation === 'string') {
-    preparation = recipe.preparation
-  } else if (recipe.preparation && typeof recipe.preparation === 'object') {
-    // старый формат: извлекаем text или steps.join('\n')
-    const mode = recipe.preparation.mode
-    if (mode === 'text' && typeof recipe.preparation.text === 'string') {
-      preparation = recipe.preparation.text
-    } else if (Array.isArray(recipe.preparation.steps)) {
-      preparation = recipe.preparation.steps
-        .filter((s) => typeof s === 'string' && s.trim())
-        .map((s) => s.trim())
-        .join('\n')
-    }
-  }
+export async function loadData(userId) {
+  const { data, error } = await supabase
+    .from('recipes')
+    .select('*')
+    .eq('user_id', userId)
+    .order('created_at', { ascending: false })
 
-  return {
-    id: typeof recipe.id === 'string' && recipe.id ? recipe.id : makeId(),
-    title: typeof recipe.title === 'string' && recipe.title.trim() ? recipe.title.trim() : 'Без названия',
-    sourceUrl: recipe.sourceUrl ? normalizeUrl(recipe.sourceUrl) : null,
-    imageUrl: typeof recipe.imageUrl === 'string' && recipe.imageUrl ? normalizeUrl(recipe.imageUrl) : null,
-    ingredients: Array.isArray(recipe.ingredients)
-      ? recipe.ingredients.filter((item) => typeof item === 'string' && item.trim()).map((item) => item.trim())
-      : [],
-    preparation,
-    isFavorite: Boolean(recipe.isFavorite),
-    archived: Boolean(recipe.archived),
-    archiveReason:
-      typeof recipe.archiveReason === 'string' && recipe.archiveReason.trim()
-        ? recipe.archiveReason.trim()
-        : null,
-    createdAt: typeof recipe.createdAt === 'string' && recipe.createdAt ? recipe.createdAt : nowIso(),
-    updatedAt: typeof recipe.updatedAt === 'string' && recipe.updatedAt ? recipe.updatedAt : nowIso(),
-    comments: Array.isArray(recipe.comments)
-      ? recipe.comments.map(normalizeComment).filter(Boolean)
-      : [],
-  }
+  if (error) throw error
+  return (data || []).map(fromSnake)
 }
 
-export function normalizeData(parsed) {
-  const recipes = Array.isArray(parsed?.recipes) ? parsed.recipes : []
-  return { version: 1, recipes: recipes.map(normalizeRecipe).filter(Boolean) }
+/* ===== Добавление рецепта ===== */
+
+export async function addRecipe(recipe, userId) {
+  const payload = {
+    user_id: userId,
+    title: recipe.title,
+    source_url: recipe.sourceUrl || null,
+    image_url: recipe.imageUrl || null,
+    ingredients: recipe.ingredients || [],
+    preparation: recipe.preparation || '',
+    is_favorite: false,
+    archived: false,
+    archive_reason: null,
+    comments: [],
+  }
+  const { data, error } = await supabase
+    .from('recipes')
+    .insert(payload)
+    .select()
+    .single()
+
+  if (error) throw error
+  return fromSnake(data)
 }
 
-// Возвращает данные и предупреждение. Битый JSON не стираем молча:
-// сохраняем копию исходной строки в отдельный ключ и начинаем с пустого списка.
-// email — персональный ключ для localStorage.
-export function loadData(email) {
-  const key = getStorageKey(email)
-  let raw = null
-  try {
-    raw = window.localStorage.getItem(key)
-  } catch {
-    return {
-      data: emptyData(),
-      warning: 'Браузер не даёт доступ к хранилищу — изменения не сохранятся.',
-    }
+/* ===== Обновление рецепта ===== */
+
+export async function updateRecipe(id, recipe, userId) {
+  const payload = {
+    title: recipe.title,
+    source_url: recipe.sourceUrl || null,
+    image_url: recipe.imageUrl || null,
+    ingredients: recipe.ingredients || [],
+    preparation: recipe.preparation || '',
+    updated_at: new Date().toISOString(),
   }
-  if (!raw) return { data: emptyData(), warning: null }
-  try {
-    return { data: normalizeData(JSON.parse(raw)), warning: null }
-  } catch {
-    try {
-      window.localStorage.setItem(`${BROKEN_BACKUP_PREFIX}${Date.now()}`, raw)
-    } catch {
-      // копию сохранить не удалось — главное не упасть
-    }
-    return {
-      data: emptyData(),
-      warning: 'Сохранённые данные были повреждены. Начали с пустого списка, копия исходных данных осталась в браузере.',
-    }
-  }
+  const { data, error } = await supabase
+    .from('recipes')
+    .update(payload)
+    .eq('id', id)
+    .eq('user_id', userId)
+    .select()
+    .single()
+
+  if (error) throw error
+  return fromSnake(data)
 }
 
-// Возвращает текст ошибки или null. Весь список пишется после каждого изменения.
-export function saveData(recipes, email) {
-  const key = getStorageKey(email)
-  try {
-    window.localStorage.setItem(key, JSON.stringify({ version: 1, recipes }))
-    return null
-  } catch {
-    return 'Не удалось сохранить: хранилище браузера недоступно или переполнено.'
+/* ===== Добавление комментария ===== */
+
+export async function addComment(recipeId, comment, userId) {
+  const { data: existing, error: fetchErr } = await supabase
+    .from('recipes')
+    .select('comments')
+    .eq('id', recipeId)
+    .eq('user_id', userId)
+    .single()
+
+  if (fetchErr) throw fetchErr
+
+  const currentComments = Array.isArray(existing?.comments) ? existing.comments : []
+  const newComments = [comment, ...currentComments]
+
+  const { error: updateErr } = await supabase
+    .from('recipes')
+    .update({ comments: newComments })
+    .eq('id', recipeId)
+
+  if (updateErr) throw updateErr
+  return comment
+}
+
+/* ===== Избранное ===== */
+
+export async function toggleFavorite(id, isFavorite, userId) {
+  const payload = {
+    is_favorite: isFavorite,
+    updated_at: new Date().toISOString(),
   }
+  const { error } = await supabase
+    .from('recipes')
+    .update(payload)
+    .eq('id', id)
+    .eq('user_id', userId)
+
+  if (error) throw error
+}
+
+/* ===== Архив ===== */
+
+export async function archiveRecipe(id, archiveReason, userId) {
+  const payload = {
+    archived: true,
+    archive_reason: archiveReason || null,
+    updated_at: new Date().toISOString(),
+  }
+  const { error } = await supabase
+    .from('recipes')
+    .update(payload)
+    .eq('id', id)
+    .eq('user_id', userId)
+
+  if (error) throw error
+}
+
+/* ===== Восстановление из архива ===== */
+
+export async function restoreRecipe(id, userId) {
+  const payload = {
+    archived: false,
+    archive_reason: null,
+    updated_at: new Date().toISOString(),
+  }
+  const { error } = await supabase
+    .from('recipes')
+    .update(payload)
+    .eq('id', id)
+    .eq('user_id', userId)
+
+  if (error) throw error
 }

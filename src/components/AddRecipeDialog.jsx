@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 
-export function AddRecipeDialog({ onClose, onSave, initialData }) {
+export function AddRecipeDialog({ onClose, onSave, initialData, saving }) {
   const [title, setTitle] = useState(initialData?.title || '')
   const [sourceUrl, setSourceUrl] = useState(initialData?.sourceUrl || '')
   const [imageUrl, setImageUrl] = useState(initialData?.imageUrl || '')
@@ -124,11 +124,11 @@ export function AddRecipeDialog({ onClose, onSave, initialData }) {
         </div>
 
         <div className="sheet-actions">
-          <Button variant="outline" onClick={onClose}>
+          <Button variant="outline" type="button" onClick={onClose} disabled={saving}>
             Отмена
           </Button>
-          <Button variant="default" type="submit">
-            {isEditing ? 'Сохранить изменения' : 'Сохранить'}
+          <Button variant="default" type="submit" disabled={saving}>
+            {saving ? 'Сохраняю…' : isEditing ? 'Сохранить изменения' : 'Сохранить'}
           </Button>
         </div>
       </div>
