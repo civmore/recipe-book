@@ -19,8 +19,10 @@ dist
 Thumbs.db
 
 .gigacode/
+.gigacode_vsc/
 .env
 .env.*
 !.env.example
+
 
 
