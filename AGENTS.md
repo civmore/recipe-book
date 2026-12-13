@@ -13,8 +13,8 @@
 
 ## Особенности проекта
 - Стек: React + Vite, JavaScript (без TypeScript), Tailwind CSS v4, компоненты в стиле shadcn/ui в `src/components/ui/`.
-- Сервера и базы данных нет. Данные: `localStorage` (ключ `recipebook.data.v1:{email}`), вход — mock в `sessionStorage` (ключ `recipebook.auth`).
-- Mock-вход не проверяет личность и не защищает данные. Не называть его защитой.
+- Сервера и базы данных нет. Данные: `localStorage` (ключ `recipebook.data.v1:{email}`), вход — Supabase (`signInWithPassword`).
+- Вход по email и паролю через Supabase. Тестовые аккаунты создаются в Dashboard.
 - `localhost` и `127.0.0.1` для браузера разные адреса, у каждого своё хранилище.
 - Работать с хранилищем только через `src/storage.js` и `src/auth.js`, чтобы позже заменить их на сервер.
 - Не трогать чужие ключи localStorage.

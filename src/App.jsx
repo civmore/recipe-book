@@ -17,7 +17,8 @@ function useMediaQuery(query) {
 }
 import { loadData, saveData } from './storage.js'
 import { makeId, nowIso } from './helpers.js'
-import { getAuth, setAuth, clearAuth } from './auth.js'
+import { supabase } from './supabase.js'
+import { getSession, signInWithPassword, signOut, onAuthStateChange } from './auth.js'
 import { AddRecipeDialog } from './components/AddRecipeDialog.jsx'
 import { RecipeCard } from './components/RecipeCard.jsx'
 import { RecipeRow } from './components/RecipeRow.jsx'
@@ -54,7 +55,8 @@ const TAB_EMPTY = {
 
 export default function App() {
   const isDesktop = useMediaQuery('(min-width: 1024px)')
-  const [authUser, setAuthUser] = useState(() => getAuth())
+  const [authUser, setAuthUser] = useState(null)
+  const [checkingAuth, setCheckingAuth] = useState(true)
   const [recipes, setRecipes] = useState([])
   const [warning, setWarning] = useState(null)
   const [tab, setTab] = useState('all')
@@ -64,6 +66,32 @@ export default function App() {
 
   const recipesRef = useRef([])
   const toastTimer = useRef(null)
+
+  // Проверка сессии при загрузке
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      const { data } = await getSession()
+      if (cancelled) return
+      setCheckingAuth(false)
+      if (data?.session?.user?.email) {
+        setAuthUser({ email: data.session.user.email })
+      }
+    })()
+    return () => { cancelled = true }
+  }, [])
+
+  // Подписка на изменения сессии (вход/выход из другой вкладки)
+  useEffect(() => {
+    const { data } = onAuthStateChange((_event, session) => {
+      if (session?.user?.email) {
+        setAuthUser({ email: session.user.email })
+      } else {
+        setAuthUser(null)
+      }
+    })
+    return () => data.subscription.unsubscribe()
+  }, [])
 
   // Загрузка данных при входе
   useEffect(() => {
@@ -117,12 +145,8 @@ export default function App() {
     return sorted.filter((recipe) => recipe.title.toLocaleLowerCase('ru-RU').includes(needle))
   }, [tabRecipes, query])
 
-  function handleLogin(email) {
-    setAuthUser({ email, registeredAt: nowIso() })
-  }
-
   function handleLogout() {
-    clearAuth()
+    signOut()
     setAuthUser(null)
     setView(null)
     setTab('all')
@@ -232,8 +256,11 @@ export default function App() {
   const hasQuery = query.trim() !== ''
 
   // Экран входа
+  if (checkingAuth) {
+    return <div className="login"><div className="login-inner"><h1 className="login-title">Книга рецептов</h1><p className="login-subtitle">Проверяем вход…</p></div></div>
+  }
   if (!authUser) {
-    return <LoginScreen onLogin={handleLogin} />
+    return <LoginScreen onLogin={setAuthUser} />
   }
 
   // Основное приложение

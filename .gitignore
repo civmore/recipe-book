@@ -17,3 +17,10 @@ dist
 # OS
 .DS_Store
 Thumbs.db
+
+.gigacode/
+.env
+.env.*
+!.env.example
+
+
