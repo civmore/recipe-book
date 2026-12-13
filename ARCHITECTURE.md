@@ -2,7 +2,7 @@
 
 ## 1. Обзор
 
-Одностраничное React-приложение для управления личной коллекцией рецептов. Данные хранятся локально в браузере, сервер отсутствует.
+Одностраничное React-приложение для управления личной коллекцией рецептов. Данные хранятся в Supabase (таблица `public.recipes`), сервера приложений нет.
 
 **Стек:** React 19, Vite 8, JavaScript (без TypeScript), shadcn/ui, Tailwind CSS v4, кастомные CSS-переменные.
 
@@ -15,8 +15,9 @@ Recipe book vibecoding/
 ├── src/
 │   ├── main.jsx              # Точка входа, рендер App
 │   ├── App.jsx               # Главный компонент: список + модалки
-│   ├── auth.js               # Mock-авторизация (sessionStorage) + код подтверждения
-│   ├── storage.js            # localStorage: загрузка/сохранение рецептов
+│   ├── auth.js               # Авторизация: getSession, signInWithPassword, signOut, onAuthStateChange
+│   ├── supabase.js           # Клиент Supabase (URL и publishable key из .env.local, таймаут запросов)
+│   ├── storage.js            # Работа с таблицей recipes: загрузка, добавление, правка, комментарии, архив
 │   ├── helpers.js            # Утилиты: makeId, nowIso, normalizeUrl, getDomain, splitLines, форматтеры
 │   ├── globals.css           # Tailwind + CSS-переменные shadcn
 │   ├── styles.css            # Кастомные стили (~1177 строк)
@@ -25,7 +26,7 @@ Recipe book vibecoding/
 │   │   ├── RecipeCard.jsx        # Карточка рецепта (поверх списка на узких экранах, справа на десктопе)
 │   │   ├── RecipeRow.jsx         # Строка в списке рецептов
 │   │   ├── AccountMenu.jsx       # Меню аккаунта (аватар + dropdown)
-│   │   ├── LoginScreen.jsx       # Экран входа: email → код из письма (отдельный файл)
+│   │   ├── LoginScreen.jsx       # Экран входа: email + пароль (отдельный файл)
 │   │   ├── ui.jsx                # Кастомные SVG-иконки, Thumbnail, EmptyState
 │   │   └── ui/                   # shadcn/ui компоненты
 │   │       ├── button.jsx
@@ -35,6 +36,10 @@ Recipe book vibecoding/
 │   │       └── dialog.jsx
 │   └── lib/
 │       └── utils.js              # cn() утилита для shadcn
+├── supabase/
+│   └── schema.sql                # Единый источник SQL: таблица, RLS, права, триггер
+├── .env.example                  # Имена переменных окружения без значений
+├── README.md                     # Как запустить, проверить и опубликовать
 ├── PRD.md                        # Продуктовые требования
 ├── ARCHITECTURE.md               # Архитектура проекта
 ├── AGENTS.md                     # Правила работы с проектом
@@ -74,26 +79,55 @@ Recipe book vibecoding/
 | `text` | string | Текст комментария |
 | `createdAt` | string (ISO) | Дата создания |
 
-### User (mock)
+### User (Supabase)
 
 | Поле | Тип | Описание |
 |------|-----|----------|
-| `email` | string | Email (нормализованный: trim + lowercase) |
-| `registeredAt` | string (ISO) | Дата регистрации (момент входа) |
+| `id` | string (uuid) | Уникальный идентификатор пользователя (Supabase auth.users) |
+| `email` | string | Email пользователя |
+
+Пользователь создаётся в Supabase Dashboard → Authentication → Users. Данные аутентификации хранятся в Supabase, сессия — в localStorage браузера через Supabase Client.
 
 ---
 
 ## 4. Хранение данных
 
-### localStorage (браузер)
+### Supabase (таблица `public.recipes`)
 
-| Ключ | Формат | Описание |
-|------|--------|----------|
-| `recipebook.data.v1:{email}` | JSON `{ version: 1, recipes: [...] }` | Персональная коллекция рецептов |
+| Поле | Тип | Описание |
+|------|-----|----------|
+| `id` | uuid | Уникальный идентификатор (Supabase) |
+| `user_id` | uuid | Ссылка на `auth.users.id` |
+| `title` | text | Название рецепта |
+| `source_url` | text \| null | Ссылка на оригинал |
+| `image_url` | text \| null | URL фотографии |
+| `ingredients` | text[] | Массив ингредиентов |
+| `preparation` | text | Текст рецепта |
+| `is_favorite` | boolean | В избранном |
+| `archived` | boolean | В архиве |
+| `archive_reason` | text \| null | Причина архивации |
+| `comments` | jsonb | Массив комментариев (JSON) |
+| `created_at` | timestamptz | Дата создания |
+| `updated_at` | timestamptz | Дата последнего обновления (авто-триггер) |
 
-- Каждый email имеет отдельный ключ в localStorage.
-- Старый ключ `recipebook.data.v1` (без email) больше не используется, но не удаляется — старые данные не затрагиваются.
-- Битый JSON не стирается молча: исходная строка копируется в `recipebook.data.v1.broken.{timestamp}`, пользователь начинает с пустого списка.
+- RLS: `authenticated` видит и меняет только строки со своим `user_id`.
+- Индекс по `(user_id, created_at desc)`.
+- Триггер `set_updated_at` автообновляет `updated_at` при каждом UPDATE.
+- Права: `anon` (гость без входа) не имеет доступа к таблице. `authenticated` может только читать (`select`), добавлять (`insert`) и менять (`update`) строки. Права на `delete` нет, потому что в приложении рецепты только архивируются.
+- Политики RLS: `select`, `insert` и `update` проверяют, что `user_id` равен `auth.uid()`. В `insert` и `update` проверка есть и для новых значений, поэтому пользователь не может записать рецепт на чужой `user_id`.
+- Приложение отправляет `user_id` в запросах, но безопасность от этого не зависит: решение принимает база по токену входа.
+
+### Комментарии (jsonb)
+
+Комментарии хранятся вложенными в колонку `comments` таблицы `recipes`:
+
+```json
+[
+  { "id": "uuid", "text": "приготовила, соли меньше", "createdAt": "2026-11-16T18:30:00.000Z" }
+]
+```
+
+Отдельной таблицы для комментариев нет.
 
 ### localStorage (Supabase Client)
 
@@ -103,6 +137,10 @@ Recipe book vibecoding/
 
 - Сессия хранится в localStorage через Supabase Client.
 - При повторном открытии — если сессия есть, сразу показывается список.
+
+### Старые данные в localStorage браузера
+
+Старые записи в ключах `recipebook.data.v1:{email}` остаются в браузере как есть — не переносим, не конвертируем.
 
 ---
 
@@ -129,10 +167,23 @@ Recipe book vibecoding/
                          ┌────────────────────────────────┐
                          │   storage.js                   │
                          │                                │
-                         │  loadData(email)               │
-                         │    → localStorage              │
-                         │  saveData(recipes)             │
-                         │    → localStorage              │
+                         │  loadData(userId)              │
+                         │    → supabase.from('recipes')  │
+                         │      .select().eq('user_id')   │
+                         │  addRecipe(recipe, userId)     │
+                         │    → supabase.from('recipes')  │
+                         │      .insert()                 │
+                         │  updateRecipe(id, recipe)      │
+                         │    → supabase.from('recipes')  │
+                         │      .update()                 │
+                         │  addComment(id, comment)       │
+                         │    → supabase.from('recipes')  │
+                         │      .update({ comments })     │
+                         │  toggleFavorite(id, flag)      │
+                         │    → supabase.from('recipes')  │
+                         │      .update()                 │
+                         │  archiveRecipe(id, reason)     │
+                         │  restoreRecipe(id)             │
                          └────────────────────────────────┘
 ```
 
@@ -143,6 +194,8 @@ Recipe book vibecoding/
 | `checkingAuth === true` | «Проверяем вход…» |
 | `checkingAuth === false && authUser === null` | LoginScreen — экран входа |
 | `checkingAuth === false && authUser !== null` | Список рецептов + аватар + модалки |
+
+Пользователь для `authUser` всегда берётся из сессии Supabase (`getSession()` и `onAuthStateChange`), поэтому в нём есть и `email`, и `id`.
 
 ### Состояния входа (LoginScreen)
 
@@ -186,7 +239,8 @@ Recipe book vibecoding/
 
 Главный компонент. Управляет:
 - Состоянием авторизации (`authUser`)
-- Списком рецептов (`recipes`)
+- Списком рецептов (`recipes`) и сообщением об ошибке загрузки (`warning`, кнопка «Повторить»)
+- Защитой от двойного сохранения (`saving` для интерфейса и `savingRef` для мгновенной проверки)
 - Текущей вкладкой (`tab`) и поиском (`query`)
 - Открытыми модалками (`view`)
 - Всплывающими уведомлениями (`toast`)
@@ -201,24 +255,17 @@ Recipe book vibecoding/
 
 ### LoginScreen.jsx
 
-Экран входа сценария «код из письма», два шага.
+Экран входа с двумя полями: email и пароль.
 
-**Состояния:** `step: 'email' | 'code'`, `email`, `code`, `error`, `demoCode`.
+**Состояния:** `email`, `password`, `error`, `loading`.
 
-**Шаг 1 — email:**
-- Поле email, кнопка «Получить код».
-- Нормализация + валидация → `generateCode()` → `storeCode()` → показ плашки «Демо-код: XXXXXX» → `step: 'code'`.
+**Логика:**
+- Валидация email (содержит `@`) и пароля (не пустой).
+- `signInWithPassword(email, password)` → Supabase.
+- Ошибка → сообщение «Неверный email или пароль».
+- Успех → `onLogin()` → `App.jsx` сам читает пользователя из сессии Supabase и показывает приложение.
 
-**Шаг 2 — код:**
-- Поле «Код из письма» (только цифры, maxLength=6, inputMode="numeric").
-- Плашка «Демо-код: XXXXXX» (постоянная, пока не вошёл или не запросил новый).
-- Кнопка «Войти» (активна при 6 цифрах).
-- Ссылка «Изменить почту» → `clearCode()` → возврат на шаг 1.
-- Ссылка «Отправить код заново» → новый код → новая плашка.
-- Неверный код → `error: 'Неверный код'`, остаёмся на шаге 2.
-- Верный код → `setAuth()` → `onLogin()`.
-
-**Стили:** `.demo-code-banner`, `.demo-code-value`, `.login-links`, `.login-link`.
+**Стили:** `.login`, `.login-inner`, `.login-form`, `.field-error`, `.login-btn`.
 
 ### AddRecipeDialog.jsx
 
@@ -269,7 +316,7 @@ Recipe book vibecoding/
 - Аватар (круг с первой буквой email)
 - Email пользователя
 - Кнопка «Закрыть»
-- Кнопка «Выйти» (clearAuth → возврат на экран входа)
+- Кнопка «Выйти» (`signOut()` → возврат на экран входа)
 
 ### auth.js
 
@@ -277,10 +324,9 @@ Recipe book vibecoding/
 
 | Функция | Описание |
 |---------|----------|
-| `getAuth()` | возвращает `supabase.auth.getSession` (не вызывается напрямую, используется в App.jsx) |
-| `setAuth(email, password)` | `supabase.auth.signInWithPassword({ email, password })` |
-| `clearAuth()` | `supabase.auth.signOut()` |
-| `hasAuth()` | возвращает `supabase.auth.getSession` |
+| `getSession()` | `supabase.auth.getSession()` — проверка текущей сессии |
+| `signInWithPassword(email, password)` | `supabase.auth.signInWithPassword({ email, password })` |
+| `signOut()` | `supabase.auth.signOut()` |
 | `onAuthStateChange(callback)` | `supabase.auth.onAuthStateChange(callback)` — подписка на изменения сессии |
 
 Сессия хранится в localStorage через Supabase Client. При успешной авторизации Supabase создаёт сессию и сохраняет токен.
@@ -291,21 +337,23 @@ Recipe book vibecoding/
 
 | Экспорт | Описание |
 |---------|----------|
-| `supabase` | Клиент, созданный `createClient(url, key)` |
+| `supabase` | Клиент, созданный `createClient(url, key, { global: { fetch } })` |
 
-Инициализируется из переменных окружения `VITE_SUPABASE_URL` и `VITE_SUPABASE_PUBLISHABLE_KEY`.
+Инициализируется из переменных окружения `VITE_SUPABASE_URL` и `VITE_SUPABASE_PUBLISHABLE_KEY`. Все запросы идут через обёртку `fetchWithTimeout`: без сети запрос завершается ошибкой сразу, при зависании сервера через 10 секунд. Иначе браузер ждёт ответ около минуты.
 
 ### storage.js
 
-Модуль работы с localStorage.
+Модуль работы с таблицей `recipes` через `supabase-js`. camelCase ↔ snake_case маппинг в одном месте. При ошибке функции выбрасывают исключение, а `App.jsx` показывает сообщение пользователю.
 
 | Функция | Описание |
 |---------|----------|
-| `getStorageKey(email)` | `recipebook.data.v1:{email}` |
-| `loadData(email)` | чтение и нормализация из localStorage |
-| `saveData(recipes, email)` | запись в localStorage |
-| `normalizeData(parsed)` | конвертация массива рецептов |
-| `normalizeRecipe(recipe)` | конвертация одного рецепта (учитывает старый формат preparation) |
+| `loadData(userId)` | `SELECT * FROM recipes WHERE user_id = ? ORDER BY created_at DESC` |
+| `addRecipe(recipe, userId)` | `INSERT INTO recipes (...) RETURNING *` |
+| `updateRecipe(id, recipe, userId)` | `UPDATE recipes SET ... WHERE id = ? AND user_id = ?` |
+| `addComment(recipeId, comment, userId)` | `UPDATE recipes SET comments = ? WHERE id = ? AND user_id = ?` (jsonb) |
+| `toggleFavorite(id, isFavorite, userId)` | `UPDATE recipes SET is_favorite = ? WHERE id = ? AND user_id = ?` |
+| `archiveRecipe(id, archiveReason, userId)` | `UPDATE recipes SET archived = true, archive_reason = ? WHERE id = ? AND user_id = ?` |
+| `restoreRecipe(id, userId)` | `UPDATE recipes SET archived = false WHERE id = ? AND user_id = ?` |
 
 ### helpers.js
 
@@ -358,12 +406,12 @@ Recipe book vibecoding/
 
 ### Жизненный цикл
 
-1. **Открытие приложения** → `getSession()` проверяет сессию Supabase.
+1. **Открытие приложения** → `getSession()` проверяет сессию Supabase, пока идёт проверка показывается «Проверяем вход…».
 2. **Нет сессии** → показывается `LoginScreen` (email + пароль).
 3. **Ввод email и пароля** → `signInWithPassword()` → Supabase создаёт сессию.
-4. **Загрузка данных** → `loadData(authUser.email)` → персональный ключ localStorage.
-5. **Выход** → `signOut()` → `setAuthUser(null)` → возврат на `LoginScreen`.
-6. **Повторный вход** → та же сессия → те же данные.
+4. **Приложение читает пользователя из сессии** (`email` и `id`) и загружает рецепты: `loadData(authUser.id)`.
+5. **Выход** → `signOut()` → `authUser = null`, список очищается, возврат на `LoginScreen`.
+6. **Повторное открытие** → сессия сохранена в localStorage браузера → сразу виден список.
 
 ### Состояния приложения
 
@@ -373,91 +421,66 @@ Recipe book vibecoding/
 
 ### Подписка на изменения сессии
 
-`onAuthStateChange` слушает события входа/выхода из любой вкладки. При выходе из другой вкладки `authUser` сбрасывается в `null`, приложение возвращается на экран входа.
+`onAuthStateChange` слушает события входа и выхода, в том числе из другой вкладки. При выходе `authUser` сбрасывается в `null`, и приложение возвращается на экран входа. Список рецептов перезагружается только при смене пользователя (`authUser.id`), а не при каждом обновлении токена.
 
 ### Схема состояний
 
 ```
-Гость ──(email + пароль, «Войти»)──► Проверка
-  ▲  ▲                                    │
-  │  └──(ошибка)───────────────────────────┘
-  └──────────────────────────(«Выйти»)───────────────────────────────────────────┘
-                                   │
-                                   ├─(успех)──► Вошёл
+                 ┌──────── ошибка (неверный email или пароль) ────────┐
+                 │                                                    │
+                 ▼                                                    │
+   Гость ──(«Войти»)──► Проверка в Supabase ──────────────────────────┘
+     ▲                         │
+     │                         │ успех
+     │                         ▼
+     └────────(«Выйти»)──── Вошёл
 ```
 
 Состояния:
-- **Гость** — экран входа, поля email и пароль. Ошибка → сообщение «Неверный email или пароль», остаёмся здесь.
-- **Проверка** — нажатие «Войти». Успех → Вошёл; ошибка → сообщение, остаёмся здесь.
-- **Вошёл** — основное приложение. Кнопка «Выйти» → Гость.
-(неверный email: остаёмся в «Гость», показывается сообщение)
-```
+- **Гость**: экран входа, поля email и пароль.
+- **Проверка в Supabase**: нажата «Войти», кнопка показывает «Входим…». Успех ведёт во «Вошёл», ошибка возвращает в «Гость» с сообщением «Неверный email или пароль».
+- **Вошёл**: основное приложение. Кнопка «Выйти» возвращает в «Гость».
 
-Состояния:
-- **Гость** — экран входа, шаг 1 (email). Неверный email → сообщение, остаёмся здесь.
-- **Код отправлен** — экран входа, шаг 2 (код + демо-код). Кнопки «Изменить почту» → Гость; «Отправить код заново» → новый код, остаёмся здесь.
-- **Проверка** — ввод кода, нажатие «Войти». Верный код → Вошёл; неверный → «Неверный код», остаёмся здесь.
-- **Вошёл** — основное приложение. Кнопка «Выйти» → Гость.
+## 9. Старые данные в localStorage
 
-Обновление страницы (F5):
-- На шаге 1 (Гость) — без изменений, форма email пуста.
-- На шаге 2 (Код отправлен) — код хранится только в памяти (Map), поэтому код теряется, возврат на шаг 1.
-- После входа (Вошёл) — сессия в `sessionStorage`, пользователь остаётся в приложении.
-- При закрытии вкладки — `sessionStorage` сбрасывается, при следующем открытии → Гость.
-
----
-
-## 9. Миграция данных
-
-### preparation: объект → строка
-
-Старый формат:
-```json
-"preparation": { "mode": "steps", "steps": ["Шаг 1", "Шаг 2"], "text": "" }
-```
-
-Новый формат:
-```json
-"preparation": "Шаг 1\nШаг 2"
-```
-
-Миграция в `normalizeRecipe()`:
-- Если `preparation` — строка → используется как есть
-- Если `preparation` — объект:
-  - `mode === 'text'` → берём `text`
-  - `mode === 'steps'` → берём `steps.join('\n')`
-
-### localStorage: общий → персональный
-
-Старый ключ: `recipebook.data.v1`
-Новый ключ: `recipebook.data.v1:{email}`
-
-Миграция не выполняется — пользователь начинает с чистого хранилища. Старый ключ остаётся нетронутым.
-
----
+Раньше (ИДЗ1) рецепты хранились в localStorage по ключам `recipebook.data.v1:{email}`. После подключения Supabase приложение их не читает, не переносит и не удаляет: они остаются в браузере как есть. Все рецепты теперь живут в таблице `public.recipes`.
 
 ## 10. Ограничения текущей реализации
 
-- Старые данные из ключа `recipebook.data.v1` (без email-суффикса) не переносятся в персональные ключи; они остаются в хранилище нетронутыми.
-- Вход по email и паролю через Supabase. Тестовые аккаунты создаются в Dashboard.
-- `localhost` и `127.0.0.1` для браузера — разные адреса с разными хранилищами localStorage. Данные не синхронизируются между ними.
-- Данные теряются при очистке браузера (localStorage).
+- Старые данные из localStorage не переносятся.
+- Вход только по email и паролю. Тестовые аккаунты создаются вручную в Supabase Dashboard. Формы регистрации и восстановления пароля нет. Открытую регистрацию в настройках проекта Supabase нужно отключить (см. аудит безопасности).
+- Приложение работает только с сетью: без неё список не загружается, а сохранение завершается ошибкой, введённые данные остаются в форме.
+- Избранное и комментарии показываются сразу и откатываются, если сервер вернул ошибку. Сохранение, правка и архив меняют список только после успешного ответа.
+- Комментарии добавляются по схеме «прочитать массив, дописать, записать». Если один и тот же рецепт одновременно комментируют с двух устройств, один из комментариев может затереться.
+- Бесплатный проект Supabase засыпает после недели без активности. Первый запрос после паузы может быть медленным или завершиться ошибкой, пока проект не включат в Dashboard.
+- Сессия хранится в localStorage браузера. При очистке данных сайта нужно войти заново, рецепты при этом остаются в Supabase.
+- `localhost` и `127.0.0.1` для браузера разные адреса с отдельным localStorage, поэтому сессия на одном из них не видна на другом.
 
-## 11. Что менять для сервера, базы и настоящего входа
+## 11. Переменные окружения и безопасность
 
-`storage.js` и `auth.js` — это слой-граница, который инкапсулирует работу с хранилищем и авторизацией. При появлении сервера их нужно заменить на API-вызовы:
+| Что | Где | Попадает в Git |
+|-----|-----|----------------|
+| `VITE_SUPABASE_URL` | `.env.local` (локально), секреты и переменные GitHub Actions (сборка) | нет, в репозитории только имена в `.env.example` |
+| `VITE_SUPABASE_PUBLISHABLE_KEY` | то же | нет |
 
-- `loadData(email)` → `GET /api/recipes` (токен из сессии/cookie)
-- `saveData(recipes, email)` → `PUT /api/recipes`
-- `getAuth()` / `setAuth()` / `clearAuth()` → настоящая авторизация (JWT, session cookie, OAuth и т.д.)
+- Publishable key и URL проекта попадают в браузерную сборку. Это нормально: ключ рассчитан на публичное использование, а доступ к данным ограничивают политики RLS.
+- Ключи `secret` и `service_role`, пароль от базы данных и пароли тестовых аккаунтов не хранятся в коде, документах и истории Git.
+- Защита чужих записей обеспечивается политиками RLS в базе, а не фильтрами в интерфейсе.
 
-localStorage заменить на базу данных (PostgreSQL, MongoDB и т.п.). Схема данных — см. схему 1 в разделе «Связи между сущностями».
+## 12. Что менять при смене бэкенда
 
-Реальная авторизация уже подключена через Supabase. Следующий этап: синхронизация рецептов между устройствами через Supabase REST API.
+`storage.js` и `auth.js` отделяют интерфейс от хранилища. Если Supabase понадобится заменить, переписывать нужно только их, а `App.jsx` и компоненты останутся прежними.
 
----
+| Сейчас | Для своего API |
+|--------|----------------|
+| `loadData(userId)` | `GET /api/recipes` |
+| `addRecipe(recipe, userId)` | `POST /api/recipes` |
+| `updateRecipe(id, recipe, userId)` | `PATCH /api/recipes/:id` |
+| `addComment(...)`, `toggleFavorite(...)` | `PATCH /api/recipes/:id` |
+| `archiveRecipe(...)`, `restoreRecipe(...)` | `PATCH /api/recipes/:id/archive` и `/restore` |
+| `signInWithPassword`, `signOut`, `getSession` | любая другая авторизация (сессия, JWT) |
 
-## 12. Зависимости
+## 13. Зависимости
 
 ### Runtime
 
@@ -486,72 +509,68 @@ localStorage заменить на базу данных (PostgreSQL, MongoDB и
 
 ## Связи между сущностями
 
-- Пользователь (User) имеет много рецептов (Recipe): рецепты лежат в localStorage под ключом `recipebook.data.v1:{email}`, то есть связь выражена ключом хранения, а не полем `userId`.
-- Рецепт (Recipe) содержит много комментариев (Comment): комментарии вложены в массив `comments` внутри рецепта.
-- Избранное и архив не отдельные сущности, а поля рецепта: `isFavorite`, `archived`, `archiveReason`.
+- Пользователь (User, Supabase auth.users) имеет много рецептов (Recipe): связь выражена полем `user_id` в таблице `recipes`.
+- Рецепт (Recipe) содержит много комментариев (Comment): комментарии вложены в jsonb-колонку `comments` внутри рецепта.
+- Избранное и архив не отдельные сущности, а поля рецепта: `is_favorite`, `archived`, `archive_reason`.
 - Удаления рецептов в v1 нет: рецепт можно только отправить в архив и вернуть.
 
 ## Схема 1. Какие данные хранятся и как они связаны
 
 ```
-User (mock, sessionStorage "recipebook.auth")
-  email, registeredAt
-        │
-        │ 1 пользователь — много рецептов
-        │ (ключ localStorage "recipebook.data.v1:{email}")
-        ▼
-Данные пользователя (JSON)
-  version: 1
-  recipes: [ ... ]
-        │
-        │ 1 рецепт — много комментариев
-        ▼
-Recipe
-  id*, title*, sourceUrl, imageUrl, ingredients[], preparation,
-  isFavorite, archived, archiveReason, createdAt, updatedAt
-        │
-        ▼
-Comment[]  (вложены в recipe.comments)
+User (Supabase auth.users)
+  id (uuid), email
+         │
+         │ 1 пользователь — много рецептов
+         │ (таблица recipes, поле user_id)
+         ▼
+Recipe (таблица public.recipes)
+  id*, user_id*, title*, source_url, image_url, ingredients[],
+  preparation, is_favorite, archived, archive_reason,
+  comments (jsonb), created_at, updated_at
+         │
+         ▼
+Comment[]  (вложены в recipe.comments, jsonb)
   id, text, createdAt
 
-* обязательные поля: id (создаётся автоматически) и title (вводит пользователь)
+* обязательные поля: id (uuid, Supabase), user_id (uuid, auth.users), title (text)
 ```
 
 ## Схема 2. От нажатия «Сохранить» до записи данных
 
 ```
-Пользователь        Форма (AddRecipeDialog)     App.jsx             storage.js          localStorage
-     │                        │                    │                    │                    │
-     │ 1. «Сохранить»         │                    │                    │                    │
-     ├───────────────────────►│                    │                    │                    │
-     │                        │ 2. title пустой?   │                    │                    │
-     │                        │    да → подсказка  │                    │                    │
-     │                        │    «Введите        │                    │                    │
-     │                        │    название», стоп │                    │                    │
-     │                        │ 3. onSave(поля)    │                    │                    │
-     │                        ├───────────────────►│                    │                    │
-     │                        │                    │ 4. создать запись: │                    │
-     │                        │                    │    id, даты,       │                    │
-     │                        │                    │    нормализация    │                    │
-     │                        │                    │    ссылки;         │                    │
-     │                        │                    │    добавить в      │                    │
-     │                        │                    │    начало списка   │                    │
-     │                        │                    │ 5. saveData(       │                    │
-     │                        │                    │    recipes, email) │                    │
-     │                        │                    ├───────────────────►│                    │
-     │                        │                    │                    │ 6. JSON.stringify  │
-     │                        │                    │                    │    {version,       │
-     │                        │                    │                    │    recipes}        │
-     │                        │                    │                    ├───────────────────►│
-     │                        │                    │ 7. список          │                    │
-     │                        │                    │    обновлён,       │                    │
-     │                        │                    │    форма закрыта   │                    │
-     │ 8. рецепт первым в «Все»│◄───────────────────┤                    │                    │
+Пользователь     Форма (AddRecipeDialog)     App.jsx              storage.js          Supabase (recipes)
+     │                     │                    │                     │                     │
+     │ 1. «Сохранить»      │                    │                     │                     │
+     ├────────────────────►│                    │                     │                     │
+     │                     │ 2. название пустое?│                     │                     │
+     │                     │    да: подсказка   │                     │                     │
+     │                     │    «Введите        │                     │                     │
+     │                     │    название», стоп │                     │                     │
+     │                     │ 3. onSave(поля)    │                     │                     │
+     │                     ├───────────────────►│                     │                     │
+     │                     │                    │ 4. уже сохраняем?   │                     │
+     │                     │                    │    да: игнорируем   │                     │
+     │                     │                    │    повторное нажатие│                     │
+     │                     │                    │ 5. addRecipe(...)   │                     │
+     │                     │                    ├────────────────────►│                     │
+     │                     │                    │                     │ 6. INSERT ... RETURNING *
+     │                     │                    │                     ├────────────────────►│
+     │                     │                    │                     │ 7. строка с id      │
+     │                     │                    │                     │◄────────────────────┤
+     │                     │                    │ 8. рецепт           │                     │
+     │                     │                    │◄────────────────────┤                     │
+     │ 9. рецепт первым    │                    │                     │                     │
+     │    в списке «Все»,  │                    │                     │                     │
+     │    «Рецепт добавлен»│                    │                     │                     │
+     │◄────────────────────┴────────────────────┤                     │                     │
+     │                                          │                     │                     │
+     │ Если на шагах 6–7 ошибка или нет сети:                                               │
+     │ форма остаётся открытой с введёнными данными, видно «Не удалось добавить рецепт»,   │
+     │ повторное нажатие доступно                                                            │
 ```
 
 ## Как проверить сохранённые данные
 
 1. Открыть приложение, войти, добавить рецепт.
-2. Нажать Ctrl+Shift+I → вкладка Application → Local Storage → адрес сайта.
-3. Найти ключ `recipebook.data.v1:{email}` и открыть значение: там JSON с массивом `recipes`.
-4. Обновить стр�                                              
+2. Открыть Supabase Dashboard → Table Editor → таблица `recipes`.
+3. Найти запись со своим `user_id` — там все поля рецепта, включая `comments` (jsonb).
