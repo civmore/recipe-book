@@ -19,6 +19,8 @@ DialogOverlay.displayName = "DialogOverlay"
 
 // Окно = неподвижная скруглённая рамка. Прокручивается только внутренний блок,
 // крестик закреплён на рамке и всегда виден.
+// Полоса прокрутки тонкая, с отступами сверху и снизу (не обрезается скруглёнными
+// углами), а крестик сдвинут левее неё и не накладывается.
 const DialogContent = React.forwardRef(
   ({ className, children, position, onOpenChange, ...props }, ref) => (
     <DialogPortal>
@@ -35,12 +37,19 @@ const DialogContent = React.forwardRef(
         )}
         {...props}
       >
-        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+        <div
+          className={cn(
+            "min-h-0 flex-1 overflow-y-auto overscroll-contain",
+            "[&::-webkit-scrollbar]:w-3",
+            "[&::-webkit-scrollbar-track]:my-16 [&::-webkit-scrollbar-track]:bg-transparent",
+            "[&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:border-[3px] [&::-webkit-scrollbar-thumb]:border-solid [&::-webkit-scrollbar-thumb]:border-transparent [&::-webkit-scrollbar-thumb]:bg-[#313131] [&::-webkit-scrollbar-thumb]:bg-clip-content"
+          )}
+        >
           {children}
         </div>
         <DialogPrimitive.Close
           onClick={() => onOpenChange?.(false)}
-          className="absolute right-3 top-3 z-10 flex h-11 w-11 items-center justify-center rounded-full bg-[#F6FBDE] text-[#313131] hover:bg-[#D4E95A] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#313131]"
+          className="absolute right-6 top-3 z-10 flex h-11 w-11 items-center justify-center rounded-full bg-[#F6FBDE] text-[#313131] hover:bg-[#D4E95A] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#313131]"
         >
           <X className="h-5 w-5" />
           <span className="sr-only">Закрыть</span>
