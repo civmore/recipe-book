@@ -129,6 +129,7 @@ export function Thumbnail({ src, alt = '', className = '' }) {
       alt={alt}
       loading="lazy"
       decoding="async"
+      referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
     />
   )
